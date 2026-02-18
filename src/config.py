@@ -5,7 +5,7 @@ SMALL_MODEL_ID = "google/gemma-3-270m" # Placeholder
 LARGE_MODEL_ID = "google/gemma-3-1b"   # Placeholder
 
 # Data Paths
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../data")
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data")
 RAW_DATA_PATH = os.path.join(DATA_DIR, "arc_easy.csv")
 
 # Router Config

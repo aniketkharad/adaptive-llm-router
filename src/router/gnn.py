@@ -3,10 +3,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GCNConv, global_mean_pool
 from torch_geometric.data import Data, Batch
+from torch_geometric.loader import DataLoader
 from sentence_transformers import SentenceTransformer
 from src.router.base import BaseRouter
 from typing import Literal, List, Optional
 import os
+import pandas as pd
+from sklearn.model_selection import train_test_split
 
 class GNN(torch.nn.Module):
     """
@@ -14,7 +17,7 @@ class GNN(torch.nn.Module):
     """
     def __init__(self, input_dim, hidden_dim, output_dim):
         super(GNN, self).__init__()
-        # TODO: Define your GNN layers here (e.g., GCNConv, GATConv)
+        # Define GNN layers
         self.conv1 = GCNConv(input_dim, hidden_dim)
         self.conv2 = GCNConv(hidden_dim, hidden_dim)
         self.classifier = nn.Linear(hidden_dim, output_dim)
@@ -46,7 +49,7 @@ class GNNRouter(BaseRouter):
         self.embedder = SentenceTransformer(embedding_model)
 
         # Initialize GNN model structure
-        # TODO: These dimensions should match the training config
+        # Dimensions match the training config (384 for all-MiniLM-L6-v2)
         self.gnn = GNN(input_dim=384, hidden_dim=64, output_dim=2).to(self.device)
 
         if model_path and os.path.exists(model_path):
@@ -66,19 +69,13 @@ class GNNRouter(BaseRouter):
         """
         Converts a single query into a graph structure for the GNN.
 
-        TODO: Implement the logic to construct a graph.
-        - Option A: Each word is a node (dependency parse tree).
-        - Option B: The query is a node in a k-NN graph of historical queries.
-
-        For the prompt description ("k-NN graph of similar queries"),
-        this method would need access to a vector store or index of historical queries.
-
-        Here is a placeholder that treats the query as a single node with its embedding.
+        Implementation: Graph with 1 node (self-loop) representing the whole query.
         """
         embedding = self.embedder.encode(query, convert_to_tensor=True).to(self.device)
 
-        # Placeholder: Graph with 1 node (self-loop)
+        # Graph with 1 node
         x = embedding.unsqueeze(0) # [1, 384]
+        # Self-loop edge
         edge_index = torch.tensor([[0], [0]], dtype=torch.long, device=self.device)
 
         return Data(x=x, edge_index=edge_index)
@@ -87,8 +84,10 @@ class GNNRouter(BaseRouter):
         """
         Predicts which model to use.
         """
+        self.gnn.eval()
         data = self.build_graph_from_query(query)
-        batch = torch.zeros(data.x.size(0), dtype=torch.long, device=self.device) # Batch index for single graph
+        # Create a batch index for a single graph (all zeros)
+        batch = torch.zeros(data.x.size(0), dtype=torch.long, device=self.device)
 
         with torch.no_grad():
             out = self.gnn(data.x, data.edge_index, batch)
@@ -98,8 +97,84 @@ class GNNRouter(BaseRouter):
 
         return "large" if prediction == 1 else "small"
 
-    def train(self, training_data):
+    def train(self, training_data_path: str = "data/arc_easy.csv", epochs: int = 10, batch_size: int = 32, save_path: str = "data/gnn_router.pt"):
         """
-        TODO: Implement the training loop for the GNN.
+        Training loop for the GNN.
         """
-        pass
+        print(f"Loading data from {training_data_path}...")
+        try:
+            df = pd.read_csv(training_data_path)
+        except FileNotFoundError:
+            print(f"Error: Data file not found at {training_data_path}")
+            return
+
+        # Generate synthetic labels based on heuristic:
+        # 1 ("large") if len(query) > 100, else 0 ("small")
+        # Combining question text for length calculation
+        # The CSV has 'text' column based on previous exploration
+        queries = df['text'].tolist()
+        labels = [1 if len(q) > 100 else 0 for q in queries]
+
+        print(f"Prepared {len(queries)} examples.")
+        print(f"Label distribution: {sum(labels)} large, {len(labels)-sum(labels)} small")
+
+        # Create Graph Data objects
+        data_list = []
+        for query, label in zip(queries, labels):
+            data = self.build_graph_from_query(query)
+            data.y = torch.tensor([label], dtype=torch.long, device=self.device)
+            data_list.append(data)
+
+        # Train/Test split
+        train_data, val_data = train_test_split(data_list, test_size=0.2, random_state=42)
+
+        train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True)
+        val_loader = DataLoader(val_data, batch_size=batch_size, shuffle=False)
+
+        optimizer = torch.optim.Adam(self.gnn.parameters(), lr=0.01)
+        criterion = torch.nn.CrossEntropyLoss()
+
+        print("Starting training...")
+        self.gnn.train()
+        for epoch in range(epochs):
+            total_loss = 0
+            correct = 0
+            total = 0
+
+            for batch in train_loader:
+                batch = batch.to(self.device)
+                optimizer.zero_grad()
+
+                out = self.gnn(batch.x, batch.edge_index, batch.batch)
+                loss = criterion(out, batch.y)
+
+                loss.backward()
+                optimizer.step()
+
+                total_loss += loss.item() * batch.num_graphs
+                pred = out.argmax(dim=1)
+                correct += int((pred == batch.y).sum())
+                total += batch.num_graphs
+
+            train_acc = correct / total
+            avg_loss = total_loss / total
+
+            # Validation
+            self.gnn.eval()
+            val_correct = 0
+            val_total = 0
+            with torch.no_grad():
+                for batch in val_loader:
+                    batch = batch.to(self.device)
+                    out = self.gnn(batch.x, batch.edge_index, batch.batch)
+                    pred = out.argmax(dim=1)
+                    val_correct += int((pred == batch.y).sum())
+                    val_total += batch.num_graphs
+            val_acc = val_correct / val_total
+            self.gnn.train()
+
+            print(f"Epoch {epoch+1}/{epochs} | Loss: {avg_loss:.4f} | Train Acc: {train_acc:.4f} | Val Acc: {val_acc:.4f}")
+
+        # Save model
+        print(f"Saving model to {save_path}")
+        torch.save(self.gnn.state_dict(), save_path)

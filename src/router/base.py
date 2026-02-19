@@ -13,4 +13,6 @@ class BaseRouter(ABC):
         """
         Decides whether to route the query to the 'small' or 'large' model.
         """
-        pass
+        if len(query) > 100:
+            return "large"
+        return "small"
